@@ -16,7 +16,7 @@ HEADERS = {
 
 PROVIDERS = {
     "cuevana": {
-        "base": "https://cuevana3m.pro",
+        "base": "https://cuevana3b.pro",
         "movies": "/pelicula/page/{page}/",
         "tvshows": "/serie/page/{page}/",
     },
