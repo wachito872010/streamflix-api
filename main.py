@@ -40,9 +40,13 @@ def clean_title(t: str) -> str:
     return t.strip()
 
 def get_soup(url: str):
-    r = requests.get(url, headers=HEADERS, timeout=15)
-    r.raise_for_status()
-    return BeautifulSoup(r.text, "html.parser")
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=25)
+        r.raise_for_status()
+        return BeautifulSoup(r.text, "html.parser")
+    except requests.exceptions.RequestException as e:
+        print(f"ERROR AL CONECTAR CON {url}: {e}")
+        raise
 
 def parse_card(el) -> dict | None:
     if el is None: return None
@@ -83,7 +87,11 @@ def parse_card(el) -> dict | None:
 def home(provider: str):
     cfg = PROVIDERS.get(provider)
     if not cfg: return {"categories": []}
-    soup = get_soup(cfg["base"] + "/")
+       try:
+        soup = get_soup(cfg["base"] + "/")
+    except Exception as e:
+        print(f"ERROR HOME {provider}: {e}")
+        return {"categories": [], "error": str(e)}
     categories = []
     seen_ids = set()
 
