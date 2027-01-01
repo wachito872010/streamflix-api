@@ -1,412 +1,315 @@
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
-import httpx
+import requests
 from bs4 import BeautifulSoup
 import re
-import json
+import html
 
 app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-DOMAINS = {
-    "cuevana": "https://cuevana3m.pro",
-    "cinehax": "https://cinehax.com"
-}
-
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-    "Accept-Language": "es-ES,es;q=0.9,en;q=0.8"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Accept-Language": "es-ES,es;q=0.9",
+    "Referer": "https://www.google.com/"
 }
 
-def clean_title(el):
-    if not el:
-        return ""
-    # Clonamos para no destruir el árbol original
-    txt = el.get_text(" ", strip=True)
-    # Limpiamos prefijos de DooPlay como "-- Episodio X"
-    txt = re.sub(r'^[-\s:]+', '', txt)
-    return txt.strip()
-
-def fix_url(href: str, domain: str) -> str:
-    if not href:
-        return ""
-    if href.startswith("//"):
-        return f"https:{href}"
-    if href.startswith("/"):
-        return f"{domain}{href}"
-    return href
-
-def parse_card(elem, domain: str):
-    # Ignorar clones de Swiper / carruseles
-    classes = elem.get("class", [])
-    if "cloned" in classes or "swiper-slide-duplicate" in classes:
-        return None
-
-    link = elem if elem.name == "a" else elem.select_one("a")
-    if not link:
-        return None
-
-    href = fix_url(link.get("href", ""), domain)
-    if not href or href == domain or href.endswith("#"):
-        return None
-
-    title_elem = elem.select_one(".title, .Title, .entry-title, h2, h3, h4, .cx-card-title")
-    title = clean_title(title_elem) if title_elem else link.get("title", "").strip()
-    if not title:
-        img_alt = elem.select_one("img")
-        title = img_alt.get("alt", "").strip() if img_alt else ""
-
-    if not title:
-        return None
-
-    img = elem.select_one("img")
-    poster = ""
-    if img:
-        poster = img.get("data-src") or img.get("data-lazy-src") or img.get("data-original") or img.get("src") or ""
-        poster = fix_url(poster, domain)
-
-    is_serie = "/serie" in href or "/series" in href or "/tv" in href
-
-    return {
-        "id": href,
-        "title": title,
-        "poster": poster,
-        "banner": poster,
-        "type": "tvshow" if is_serie else "movie",
-        "quality": "HD"
+PROVIDERS = {
+    "cuevana": {
+        "base": "https://cuevana3m.pro",
+        "movies": "/pelicula/page/{page}/",
+        "tvshows": "/serie/page/{page}/",
+    },
+    "cinehax": {
+        "base": "https://cinehax.com",
+        "movies": "/peliculas/page/{page}/",
+        "tvshows": "/series/page/{page}/",
     }
+}
 
-@app.get("/")
-def root():
-    return {"status": "✅ StreamFlix API OK"}
+def clean_title(t: str) -> str:
+    if not t: return ""
+    t = html.unescape(t).strip()
+    # Limpia "Ver " del principio que mete CineHax/Cuevana
+    if t.lower().startswith("ver "):
+        t = t[4:].strip()
+    # Si es titulo de episodio "Beast Games - Temporada 3 - Episodio 7 (2024)" -> solo "Beast Games"
+    if " - Temporada" in t:
+        t = t.split(" - Temporada")[0].strip()
+    t = re.sub(r'\s*\(\d{4}\)\s*$', '', t) # quita (2024) al final
+    return t.strip()
 
-# ═════════════════════════════════════════════════════════
-# 1. HOME (INICIO)
-# ═════════════════════════════════════════════════════════
+def get_soup(url: str):
+    r = requests.get(url, headers=HEADERS, timeout=15)
+    r.raise_for_status()
+    return BeautifulSoup(r.text, "html.parser")
+
+def parse_card(el) -> dict | None:
+    if el is None: return None
+    # FILTRO CLAVE PARA DUPLICADOS
+    cls = el.get("class", [])
+    if "cloned" in cls or "swiper-slide-duplicate" in cls:
+        return None
+
+    a = el.select_one("a[href]")
+    if not a: return None
+    href = a.get("href", "").strip()
+    if not href or href == "#": return None
+    # Si es episodio, lo ignoramos en el home - debe ser serie
+    if "/episodio/" in href:
+        return None
+
+    # Titulo
+    title_el = el.select_one("h3, h2, .title, .entry-title, figcaption")
+    title = clean_title(title_el.get_text(strip=True) if title_el else a.get_text(strip=True))
+    if not title or len(title) < 2: return None
+
+    # Poster - soporta data-src, src, data-lazy-src
+    img = el.select_one("img")
+    poster = None
+    if img:
+        poster = img.get("data-src") or img.get("data-lazy-src") or img.get("src")
+        if poster and poster.startswith("//"): poster = "https:" + poster
+        if poster and poster.startswith("/"): 
+            # poster relativo
+            pass
+
+    # Tipo por URL
+    type_ = "tvshow" if ("/serie" in href or "/series" in href) else "movie"
+
+    return {"id": href, "title": title, "type": type_, "poster": poster, "banner": poster}
+
 @app.get("/api/{provider}/home")
-async def get_home(provider: str):
-    domain = DOMAINS.get(provider.lower())
-    if not domain:
-        raise HTTPException(status_code=404, detail="Provider no encontrado")
-
-    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=25) as client:
-        r = await client.get(domain)
-
-    soup = BeautifulSoup(r.text, "lxml")
+def home(provider: str):
+    cfg = PROVIDERS.get(provider)
+    if not cfg: return {"categories": []}
+    soup = get_soup(cfg["base"] + "/")
     categories = []
     seen_ids = set()
 
-    # 1. Slider / Featured
-    featured_items = []
-    # Intento JS slider CineHax
-    script = soup.find("script", string=re.compile(r'movies\s*='))
-    if script and script.string:
-        try:
-            raw = script.string.split("movies =")[1].split(";")[0].strip()
-            data = json.loads(raw)
-            for item in data:
-                slug = item.get("slug") or item.get("url") or item.get("link") or ""
-                url = fix_url(slug, domain)
-                if url and url not in seen_ids:
-                    seen_ids.add(url)
-                    title = item.get("title") or item.get("title_text") or item.get("name") or ""
-                    bg = fix_url(item.get("backdrop") or item.get("bg") or item.get("poster") or "", domain)
-                    is_serie = "/serie" in url
-                    featured_items.append({
-                        "id": url,
-                        "title": title,
-                        "poster": bg,
-                        "banner": bg,
-                        "type": "tvshow" if is_serie else "movie",
-                        "rating": float(item.get("rating", 0.0))
-                    })
-        except Exception:
-            pass
-
-    # Si no hubo slider JS, buscar slider HTML (Cuevana / DooPlay)
-    if not featured_items:
-        for card in soup.select(".featured .item, .slider-movies .item, #featured-titles article"):
-            p = parse_card(card, domain)
-            if p and p["id"] not in seen_ids:
-                seen_ids.add(p["id"])
-                featured_items.append(p)
-
-    if featured_items:
-        categories.append({"name": "Featured", "list": featured_items[:12]})
-
-    # 2. Secciones completas de Home
-    sections = soup.select(".scroll-section, section, .items-section, #archive-content")
-    for sec in sections:
-        title_elem = sec.select_one(".scroll-title, .section-title, h2, h3")
-        sec_title = clean_title(title_elem) if title_elem else ""
-        if not sec_title or sec_title.lower() in ["filtros", "destacadas"]:
+    # Cuevana y CineHax usan .module, section, .Top
+    for block in soup.select("section, div.module, div.Top, .home-section"):
+        h = block.select_one("h2, h3, .widget-title, .Title")
+        if not h: continue
+        cat_name = h.get_text(strip=True)
+        if not cat_name: continue
+        if "episodio" in cat_name.lower(): # FILTRO: NO MOSTRAR "Ultimos Episodios" en home
             continue
+        if len(cat_name) > 35: continue
 
         items = []
-        for card in sec.select(".cx-card, a.cx-card, article, .item"):
-            p = parse_card(card, domain)
-            if p and p["id"] not in seen_ids:
-                seen_ids.add(p["id"])
-                items.append(p)
-
-        if items:
-            categories.append({"name": sec_title, "list": items})
-
-    # 3. Fallback de emergencia si no se detectaron secciones
-    if len(categories) <= 1:
-        movies_list = []
-        shows_list = []
-        for card in soup.select(".cx-card, a.cx-card, article, .item"):
-            p = parse_card(card, domain)
-            if p and p["id"] not in seen_ids:
-                seen_ids.add(p["id"])
-                if p["type"] == "tvshow":
-                    shows_list.append(p)
-                else:
-                    movies_list.append(p)
-
-        if movies_list:
-            categories.append({"name": "Películas Recientes", "list": movies_list[:20]})
-        if shows_list:
-            categories.append({"name": "Series Populares", "list": shows_list[:20]})
+        for el in block.select("article, .TPost, .poster, li.TPostMv, .item"):
+            card = parse_card(el)
+            if card and card["id"] not in seen_ids:
+                seen_ids.add(card["id"])
+                items.append(card)
+        
+        # Deduplica por id dentro de la categoria
+        items = list({x["id"]: x for x in items}.values())
+        if len(items) >= 3: # solo categorias con contenido
+            categories.append({"name": cat_name, "list": items})
 
     return {"categories": categories}
 
-# ═════════════════════════════════════════════════════════
-# 2. PELÍCULAS (MOVIES TAB)
-# ═════════════════════════════════════════════════════════
+def fetch_catalog(provider: str, type_: str):
+    cfg = PROVIDERS[provider]
+    return cfg["movies"] if type_ == "movies" else cfg["tvshows"]
+
 @app.get("/api/{provider}/movies")
-async def get_movies(provider: str, page: int = 1):
-    domain = DOMAINS.get(provider.lower())
-    if not domain:
-        return []
+def movies(provider: str, page: int = 1):
+    cfg = PROVIDERS.get(provider)
+    if not cfg: return []
+    path = fetch_catalog(provider, "movies").format(page=page)
+    soup = get_soup(cfg["base"] + path)
+    items = []
+    seen=set()
+    for el in soup.select("article, .TPost, .poster, li"):
+        c = parse_card(el)
+        if c and c["id"] not in seen:
+            seen.add(c["id"]); items.append(c)
+    return items
 
-    # URLs correctas para cada CMS
-    if provider.lower() == "cinehax":
-        url = f"{domain}/movies?page={page}" if page > 1 else f"{domain}/movies"
-    else:
-        url = f"{domain}/pelicula/page/{page}/" if page > 1 else f"{domain}/pelicula/"
-
-    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=25) as client:
-        r = await client.get(url)
-        if r.status_code == 404:
-            return []
-
-    soup = BeautifulSoup(r.text, "lxml")
-    seen_ids = set()
-    result = []
-
-    for card in soup.select(".cx-card, a.cx-card, article, .item"):
-        p = parse_card(card, domain)
-        if p and p["id"] not in seen_ids:
-            p["type"] = "movie"
-            seen_ids.add(p["id"])
-            result.append(p)
-
-    return result
-
-# ═════════════════════════════════════════════════════════
-# 3. SERIES (TV SHOWS TAB)
-# ═════════════════════════════════════════════════════════
 @app.get("/api/{provider}/tvshows")
-async def get_tvshows(provider: str, page: int = 1):
-    domain = DOMAINS.get(provider.lower())
-    if not domain:
-        return []
+def tvshows(provider: str, page: int = 1):
+    cfg = PROVIDERS.get(provider)
+    if not cfg: return []
+    path = fetch_catalog(provider, "tvshows").format(page=page)
+    soup = get_soup(cfg["base"] + path)
+    items = []
+    seen=set()
+    for el in soup.select("article, .TPost, .poster, li"):
+        c = parse_card(el)
+        if c and "movie" not in c["type"] and c["id"] not in seen:
+             seen.add(c["id"]); items.append(c)
+    # fallback si no hay nada es porque el selector no coincidio
+    if not items:
+        for el in soup.select("a[href*='/serie/']"):
+            parent = el.find_parent("article") or el.find_parent("li") or el
+            c = parse_card(parent)
+            if c and c["id"] not in seen:
+                seen.add(c["id"]); items.append(c)
+    return items
 
-    if provider.lower() == "cinehax":
-        url = f"{domain}/series?page={page}" if page > 1 else f"{domain}/series"
-    else:
-        url = f"{domain}/serie/page/{page}/" if page > 1 else f"{domain}/serie/"
-
-    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=25) as client:
-        r = await client.get(url)
-        if r.status_code == 404:
-            return []
-
-    soup = BeautifulSoup(r.text, "lxml")
-    seen_ids = set()
-    result = []
-
-    for card in soup.select(".cx-card, a.cx-card, article, .item"):
-        p = parse_card(card, domain)
-        if p and p["id"] not in seen_ids:
-            p["type"] = "tvshow"
-            seen_ids.add(p["id"])
-            result.append(p)
-
-    return result
-
-# ═════════════════════════════════════════════════════════
-# 4. BÚSQUEDA (SEARCH)
-# ═════════════════════════════════════════════════════════
-@app.get("/api/{provider}/search")
-async def search(provider: str, q: str, page: int = 1):
-    domain = DOMAINS.get(provider.lower())
-    if not domain:
-        return []
-
-    if provider.lower() == "cinehax":
-        url = f"{domain}/search?q={q}&page={page}"
-    else:
-        url = f"{domain}/page/{page}/?s={q}" if page > 1 else f"{domain}/?s={q}"
-
-    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=25) as client:
-        r = await client.get(url)
-
-    soup = BeautifulSoup(r.text, "lxml")
-    seen_ids = set()
-    result = []
-
-    for card in soup.select(".cx-card, a.cx-card, article, .item, .result-item"):
-        p = parse_card(card, domain)
-        if p and p["id"] not in seen_ids:
-            seen_ids.add(p["id"])
-            result.append(p)
-
-    return result
-
-# ═════════════════════════════════════════════════════════
-# 5. DETALLE DE PELÍCULA / SERIE
-# ═════════════════════════════════════════════════════════
 @app.get("/api/{provider}/detail")
-async def get_detail(provider: str, url: str):
-    domain = DOMAINS.get(provider.lower())
-    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=25) as client:
-        r = await client.get(url)
+def detail(provider: str, url: str = Query(...)):
+    cfg = PROVIDERS.get(provider)
+    # Si es URL de episodio, redirigir a la serie madre
+    if "/episodio/" in url:
+        s = get_soup(url)
+        # Cuevana tiene <a href=".../serie/..."> ir a serie
+        serie_a = s.select_one("a[href*='/serie/'], a[href*='/series/']")
+        if serie_a:
+            url = serie_a.get("href")
 
-    soup = BeautifulSoup(r.text, "lxml")
+    soup = get_soup(url)
+    # Titulo
+    title_el = soup.select_one("h1, .sheader h1, .data h1, .Title")
+    title = clean_title(title_el.get_text(strip=True) if title_el else "Sin titulo")
     
-    # 1. Título
-    title_el = soup.select_one("h1.entry-title, .data h1, h1, .title")
-    title = clean_title(title_el) if title_el else ""
+    poster_el = soup.select_one(".poster img, .sheader .poster img, .Image img")
+    poster = poster_el.get("data-src") or poster_el.get("src") if poster_el else None
+    if poster and poster.startswith("//"): poster = "https:" + poster
 
-    # 2. Sinopsis
-    desc_el = soup.select_one(".sinopsis, .overview, .entry-content p, .wp-content p, .description")
-    overview = desc_el.get_text(strip=True) if desc_el else ""
+    overview_el = soup.select_one(".wp-content p, .overview p, .Description p, [itemprop='description']")
+    overview = overview_el.get_text(strip=True) if overview_el else ""
 
-    # 3. Imágenes
-    poster_el = soup.select_one(".poster img, .cover img, meta[property='og:image']")
-    poster = ""
-    if poster_el:
-        poster = poster_el.get("content") if poster_el.name == "meta" else (poster_el.get("data-src") or poster_el.get("src") or "")
-        poster = fix_url(poster, domain)
+    is_tv = "/serie" in url or "/series" in url or soup.select_one(".se-c, #seasons, .episodios") is not None
 
-    # 4. Año y Rating
-    date_el = soup.select_one(".year, .date, .release-date")
-    year = date_el.get_text(strip=True)[:4] if date_el else None
-    
-    rating_el = soup.select_one(".rating, .vote-average, .dt_rating_vgs")
-    rating = None
-    if rating_el:
-        try:
-            rating = float(re.findall(r"\d+\.?\d*", rating_el.get_text())[0])
-        except Exception:
-            rating = None
+    seasons = []
+    if is_tv:
+        # CUEVANA: .se-c > .se-q (numero) y .se-a li
+        blocks = soup.select(".se-c, div[id^='season'], .aa-drp")
+        if not blocks: # fallback: buscar todos los links de episodios y agrupar
+            blocks = []
+            eps = soup.select("a[href*='/episodio/']")
+            # crear temporada unica si no hay estructura
+            if eps:
+                episodes=[]
+                for idx, a in enumerate(eps[:30], 1):
+                    ep_href = a.get("href")
+                    ep_title = clean_title(a.get_text(strip=True)) or f"Episodio {idx}"
+                    # intenta sacar numero del href epiXX
+                    m = re.search(r'episodio-(\d+)', ep_href)
+                    num = int(m.group(1)) if m else idx
+                    episodes.append({"id": ep_href, "number": num, "title": ep_title, "poster": poster})
+                seasons.append({"number": 1, "title": "Temporada 1", "episodes": episodes})
+        else:
+            for s_idx, block in enumerate(blocks, 1):
+                # numero de temporada
+                num_el = block.select_one(".se-q, .title, span")
+                txt = num_el.get_text(strip=True) if num_el else f"Temporada {s_idx}"
+                m = re.search(r'(\d+)', txt)
+                s_num = int(m.group(1)) if m else s_idx
 
-    is_serie = "/serie" in url or "/series" in url
+                episodes=[]
+                for ep_el in block.select("li, a[href*='/episodio/']"):
+                    a = ep_el.select_one("a[href*='/episodio/']") or ep_el if ep_el.name == "a" else None
+                    if not a: continue
+                    ep_href = a.get("href")
+                    if not ep_href or "/episodio/" not in ep_href: continue
+                    # Titulo del episodio
+                    ep_title_el = ep_el.select_one(".episodiotitle, .title, img[alt]")
+                    ep_title = ep_title_el.get_text(strip=True) if ep_title_el and ep_title_el.get_text(strip=True) else a.get_text(strip=True)
+                    ep_title = clean_title(ep_title) or f"Episodio {len(episodes)+1}"
+                    # filtra titulos basura
+                    if ep_title.lower().startswith("ver "): ep_title = clean_title(ep_title)
+                    m2 = re.search(r'[xX\- ](\d+)$', ep_href)
+                    ep_num = int(m2.group(1)) if m2 else len(episodes)+1
+                    episodes.append({"id": ep_href, "number": ep_num, "title": ep_title, "poster": poster})
+                
+                # Deduplica episodios
+                episodes = list({e["id"]: e for e in episodes}.values())
+                if episodes:
+                    seasons.append({"number": s_num, "title": f"Temporada {s_num}", "episodes": episodes})
 
-    if is_serie:
-        episodes = []
-        # DooPlay episodes selector
-        ep_elements = soup.select(".episodios li, .episodes-list li, .se-c .episodes li")
-        for idx, ep_el in enumerate(ep_elements):
-            ep_link = ep_el.select_one("a")
-            if not ep_link:
-                continue
-            ep_url = fix_url(ep_link.get("href", ""), domain)
-            ep_title_el = ep_el.select_one(".episodiotitle a, .ep-title, .title, a")
-            ep_title = ep_title_el.get_text(strip=True) if ep_title_el else f"Episodio {idx + 1}"
-            
-            # Número de temporada / episodio
-            numerando = ep_el.select_one(".numerando")
-            s_num, e_num = 1, idx + 1
-            if numerando and "-" in numerando.get_text():
-                parts = numerando.get_text().split("-")
-                s_num = int(parts[0].strip()) if parts[0].strip().isdigit() else 1
-                e_num = int(parts[1].strip()) if parts[1].strip().isdigit() else idx + 1
-
-            episodes.append({
-                "id": ep_url,
-                "number": e_num,
-                "season": s_num,
-                "title": ep_title,
-                "poster": poster
-            })
-
-        return {
-            "id": url,
-            "title": title,
-            "overview": overview,
-            "poster": poster,
-            "banner": poster,
-            "releaseDate": year,
-            "rating": rating,
-            "type": "tvshow",
-            "seasons": [{
-                "number": 1,
-                "title": "Temporada 1",
-                "episodes": episodes
-            }] if episodes else []
-        }
+        type_ = "tvshow"
+    else:
+        type_ = "movie"
 
     return {
-        "id": url,
-        "title": title,
-        "overview": overview,
-        "poster": poster,
-        "banner": poster,
-        "releaseDate": year,
-        "rating": rating,
-        "type": "movie"
+        "id": url, "title": title, "type": type_, 
+        "poster": poster, "banner": poster, "overview": overview,
+        "seasons": seasons if is_tv else None
     }
 
-# ═════════════════════════════════════════════════════════
-# 6. SERVIDORES DE VIDEO
-# ═════════════════════════════════════════════════════════
 @app.get("/api/{provider}/servers")
-async def get_servers(provider: str, url: str):
-    domain = DOMAINS.get(provider.lower())
-    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=25) as client:
-        r = await client.get(url)
-        soup = BeautifulSoup(r.text, "lxml")
-        servers = []
+def servers(provider: str, url: str = Query(...)):
+    cfg = PROVIDERS.get(provider)
+    soup = get_soup(url)
+    servers = []
 
-        # 1. DooPlay AJAX (Cuevana)
-        for idx, opt in enumerate(soup.select("#playeroptionsul li, .dooplay_player_option")):
-            name = opt.select_one(".title, span")
-            s_name = name.get_text(strip=True) if name else f"Servidor {idx + 1}"
-            
-            pid = opt.get("data-post")
-            nume = opt.get("data-nume")
-            dtype = opt.get("data-type", "movie")
-            if pid and nume:
+    if provider == "cuevana":
+        # DooPlay: data-post / data-nume
+        for li in soup.select("#playeroptionsul li, li[data-post]"):
+            post = li.get("data-post")
+            nume = li.get("data-nume")
+            tipe = li.get("data-type") or "movie"
+            name = li.get_text(strip=True).lower() or "servidor"
+            if post and nume:
                 try:
-                    ajax_res = await client.post(
-                        f"{domain}/wp-admin/admin-ajax.php",
-                        data={"action": "doo_player_ajax", "post": pid, "nume": nume, "type": dtype}
-                    )
-                    data = ajax_res.json()
-                    embed_url = data.get("embed_url", "")
-                    if "<iframe" in embed_url:
-                        embed_url = BeautifulSoup(embed_url, "lxml").select_one("iframe").get("src", "")
-                    
-                    if embed_url:
-                        embed_url = fix_url(embed_url, domain)
-                        servers.append({"id": f"srv_{idx}", "name": s_name, "src": embed_url})
-                except Exception:
-                    pass
+                    r = requests.post(cfg["base"] + "/wp-admin/admin-ajax.php",
+                        data={"action": "doo_player_ajax", "post": post, "nume": nume, "type": tipe},
+                        headers=HEADERS, timeout=10)
+                    m = re.search(r'"embed_url"\s*:\s*"([^"]+)"', r.text)
+                    if m:
+                        src = m.group(1).replace("\\/", "/")
+                        src = html.unescape(src)
+                        servers.append({"id": f"{post}-{nume}", "name": name, "src": src})
+                        continue
+                    m2 = re.search(r'src="([^"]+)"', r.text)
+                    if m2:
+                        servers.append({"id": f"{post}-{nume}", "name": name, "src": html.unescape(m2.group(1))})
+                except: pass
+            # fallback iframe directo
+            iframe = li.select_one("iframe")
+            if iframe and iframe.get("src"):
+                servers.append({"id": name, "name": name, "src": iframe.get("src")})
 
-        # 2. Iframes directos / UnlimPlay (CineHax)
-        if not servers:
-            for idx, iframe in enumerate(soup.select("#cx-main-iframe, iframe[src]")):
-                src = iframe.get("src", "")
-                if src and not "about:blank" in src and not "google" in src:
-                    src = fix_url(src, domain)
-                    servers.append({
-                        "id": f"srv_{idx}",
-                        "name": "UnlimPlay" if "unlimplay" in src else f"Servidor {idx + 1}",
-                        "src": src
-                    })
+    # CINEHAX y fallback generico para ambos
+    # Busca todos los iframes y opciones con data-server
+    for iframe in soup.select("iframe"):
+        src = iframe.get("src") or iframe.get("data-src")
+        if not src: continue
+        if src.startswith("//"): src = "https:" + src
+        if "youtube" in src or "facebook" in src: continue
+        name = "unlimplay" if "unlimplay" in src else iframe.get("title") or "player"
+        servers.append({"id": name.lower(), "name": name.lower(), "src": src})
 
-        return servers
+    for li in soup.select("[data-server], .OptionsLangDisp li, .player-option"):
+        src = li.get("data-src") or li.get("data-link") or li.get("data-url")
+        name = (li.get("data-server") or li.get_text(strip=True) or "servidor").lower()
+        if src:
+            if src.startswith("//"): src = "https:" + src
+            servers.append({"id": name, "name": name, "src": src})
+
+    # Deduplica por src y asegura que unlimplay no se filtre
+    uniq = {}
+    for s in servers:
+        if s["src"] not in uniq:
+            uniq[s["src"]] = s
+    return list(uniq.values())
+
+@app.get("/api/{provider}/search")
+def search(provider: str, q: str, page: int = 1):
+    cfg = PROVIDERS.get(provider)
+    soup = get_soup(f"{cfg['base']}/?s={q}")
+    items=[]
+    seen=set()
+    for el in soup.select("article, .TPost, .result-item"):
+        c = parse_card(el)
+        if c and c["id"] not in seen:
+            seen.add(c["id"]); items.append(c)
+    return items
+
+@app.get("/api/{provider}/genre")
+def genre(provider: str, id: str, page: int = 1):
+    cfg = PROVIDERS.get(provider)
+    # genero/accion/page/1/ con slash final
+    soup = get_soup(f"{cfg['base']}/genero/{id}/page/{page}/")
+    items=[]
+    seen=set()
+    for el in soup.select("article, .TPost"):
+        c = parse_card(el)
+        if c and c["id"] not in seen:
+            seen.add(c["id"]); items.append(c)
+    return items
