@@ -27,7 +27,7 @@ PROVIDERS = {
 }
 
 def abs_url(href: str, base: str) -> str:
-    if not href: return href
+    if not href: return ""
     href = href.strip()
     if href.startswith("http"): return href
     if href.startswith("//"): return "https:" + href
@@ -39,15 +39,20 @@ def clean_title(t: str) -> str:
     t = html.unescape(t).strip()
     if t.lower().startswith("ver "):
         t = t[4:].strip()
-    if t.lower().startswith("serie "): # limpia "Serie Harry Potter" -> "Harry Potter"
+    if t.lower().startswith("serie "):
         t = t[6:].strip()
     if " - Temporada" in t:
         t = t.split(" - Temporada")[0].strip()
     t = re.sub(r'\s*\(\d{4}\)\s*$', '', t)
     return t.strip()
 
+def is_valid_content(href: str) -> bool:
+    # SOLO deja pasar /pelicula/slug o /serie/slug - BLOQUEA /series, /peliculas, ?orden=, ?page=, /favoritos
+    if not href: return False
+    # debe contener /pelicula/XXXX o /serie/XXXX con slug
+    return bool(re.search(r'/(pelicula|serie)/[a-z0-9\-_]+', href, re.I))
+
 def get_soup(url: str):
-    # si te llega url relativa, la hacemos absoluta con cuevana por defecto
     if url.startswith("/"):
         url = PROVIDERS["cuevana"]["base"] + url
     r = requests.get(url, headers=HEADERS, timeout=25)
@@ -56,59 +61,57 @@ def get_soup(url: str):
 
 def parse_card(el, base) -> dict | None:
     if el is None: return None
-    cls = el.get("class", [])
-    if "cloned" in cls or "swiper-slide-duplicate" in cls:
+    if "cloned" in el.get("class", []) or "swiper-slide-duplicate" in el.get("class", []):
         return None
+    
     a = el.select_one("a[href]")
-    if not a: return None
+    if not a: 
+        # si el mismo elemento es el <a>
+        if el.name == "a" and el.get("href"):
+            a = el
+        else:
+            return None
+            
     href = abs_url(a.get("href", ""), base)
-    if not href or href == "#": return None
-    if "/episodio/" in href:
+    if not is_valid_content(href): # <--- FILTRO CLAVE ANTI-MENU
         return None
 
-    # TITULO - elimina badges <span>4K</span> <span>2024</span> que causan el "Bars4"
-    title_el = el.select_one(".item-detail p, h3, h2, .Title, .entry-title, figcaption")
+    # Titulo - quita badges <span>4K</span> que causaban el "Bars4"
+    title_el = el.select_one(".item-detail p, h3, h2, .Title, .entry-title")
     if title_el:
-        # clonamos para no borrar original y le quitamos spans
         clone = BeautifulSoup(str(title_el), "html.parser")
         for bad in clone.select("span, small, i, .Year, .Qlty"):
             bad.decompose()
         title = clean_title(clone.get_text(strip=True))
-        if not title:
-            title = clean_title(title_el.get_text(strip=True))
     else:
         title = clean_title(a.get_text(strip=True))
     
-    if not title or len(title) < 2: return None
+    if not title or len(title) < 2 or title.lower() in ["series","peliculas","destacadas","siguiente","anterior"]:
+        return None
 
     img = el.select_one("img.poster, img")
     poster = None
     if img:
-        poster = img.get("data-src") or img.get("data-lazy-src") or img.get("src")
+        poster = img.get("data-src") or img.get("data-lazy-src") or img.get("src") or img.get("data-srcset", "").split(" ")[0]
         poster = abs_url(poster, base) if poster else None
 
-    type_ = "tvshow" if ("/serie" in href or "/series" in href) else "movie"
+    type_ = "tvshow" if "/serie" in href else "movie"
     return {"id": href, "title": title, "type": type_, "poster": poster, "banner": poster}
 
 @app.get("/api/{provider}/home")
 def home(provider: str):
     cfg = PROVIDERS.get(provider)
     if not cfg: return {"categories": []}
-    try:
-        soup = get_soup(cfg["base"] + "/")
-    except Exception as e:
-        return {"categories": [], "error": str(e)}
-    
+    soup = get_soup(cfg["base"] + "/")
     categories = []
     seen_ids = set()
-    for block in soup.select("section, div.module, div.Top, .home-section"):
+    for block in soup.select("section, div.module, div.Top, .home-section, main"):
         h = block.select_one("h2, h3, .widget-title, .Title")
         if not h: continue
         cat_name = h.get_text(strip=True)
-        if not cat_name or "episodio" in cat_name.lower() or len(cat_name) > 35:
-            continue
+        if not cat_name or "episodio" in cat_name.lower() or len(cat_name) > 35: continue
         items = []
-        for el in block.select("article, .TPost, .poster, li.TPostMv, .item, .TPostMv"):
+        for el in block.select("article, .TPostMv, .TPost, .item, a[href*='/pelicula/'], a[href*='/serie/']"):
             card = parse_card(el, cfg["base"])
             if card and card["id"] not in seen_ids:
                 seen_ids.add(card["id"])
@@ -122,12 +125,14 @@ def home(provider: str):
 def movies(provider: str, page: int = 1):
     cfg = PROVIDERS.get(provider)
     if not cfg: return []
-    path = cfg["movies"].format(page=page)
-    soup = get_soup(cfg["base"] + path)
+    url = cfg["base"] + cfg["movies"].format(page=page)
+    soup = get_soup(url)
     items, seen = [], set()
-    # .movie-item NO existe, usamos selectores reales de cuevana3b
-    for el in soup.select("article, .TPostMv, .TPost, li, .item"):
-        c = parse_card(el, cfg["base"])
+    # SOLO busca links que sean peliculas
+    for a in soup.select("a[href*='/pelicula/']"):
+        parent = a.find_parent("article") or a.find_parent("div") or a
+        c = parse_card(parent, cfg["base"])
+        if not c: c = parse_card(a, cfg["base"])
         if c and c["id"] not in seen:
             seen.add(c["id"]); items.append(c)
     return items
@@ -136,98 +141,81 @@ def movies(provider: str, page: int = 1):
 def tvshows(provider: str, page: int = 1):
     cfg = PROVIDERS.get(provider)
     if not cfg: return []
-    path = cfg["tvshows"].format(page=page)
-    soup = get_soup(cfg["base"] + path)
+    url = cfg["base"] + cfg["tvshows"].format(page=page)
+    soup = get_soup(url)
     items, seen = [], set()
-    for el in soup.select("article, .TPostMv, .TPost, li, .item"):
-        c = parse_card(el, cfg["base"])
+    for a in soup.select("a[href*='/serie/']"):
+        parent = a.find_parent("article") or a.find_parent("div") or a
+        c = parse_card(parent, cfg["base"])
+        if not c: c = parse_card(a, cfg["base"])
         if c and c["type"] == "tvshow" and c["id"] not in seen:
             seen.add(c["id"]); items.append(c)
-    # fallback especial para cuevana
-    if not items:
-        for a in soup.select("a[href*='/serie/']"):
-            href = abs_url(a.get("href"), cfg["base"])
-            if href in seen: continue
-            c = parse_card(a.find_parent("article") or a.find_parent("li") or a, cfg["base"])
-            if c and c["id"] not in seen:
-                seen.add(c["id"]); items.append(c)
     return items
 
 @app.get("/api/{provider}/detail")
 def detail(provider: str, url: str = Query(...)):
     cfg = PROVIDERS.get(provider)
-    if not cfg: return {"id": url, "title": "Error", "type": "movie"}
-    
     url = abs_url(url, cfg["base"])
-    
     if "/episodio/" in url:
         s = get_soup(url)
-        serie_a = s.select_one("a[href*='/serie/'], a[href*='/series/']")
-        if serie_a:
-            url = abs_url(serie_a.get("href"), cfg["base"])
-
-    soup = get_soup(url)
+        serie_a = s.select_one("a[href*='/serie/']")
+        if serie_a: url = abs_url(serie_a.get("href"), cfg["base"])
     
-    title_el = soup.select_one("h1, .sheader h1, .data h1, .Title")
+    soup = get_soup(url)
+    title_el = soup.select_one("h1, .sheader h1, .data h1")
     if title_el:
         clone = BeautifulSoup(str(title_el), "html.parser")
-        for bad in clone.select("span, small, .Year, .Qlty"):
-            bad.decompose()
+        for bad in clone.select("span, small, .Year"): bad.decompose()
         title = clean_title(clone.get_text(strip=True))
-    else:
-        title = "Sin titulo"
+    else: title = "Sin titulo"
     
-    poster_el = soup.select_one(".poster img, .sheader .poster img, .Image img, .TPostBg img")
-    poster = None
-    if poster_el:
-        poster = poster_el.get("data-src") or poster_el.get("data-lazy-src") or poster_el.get("src")
-        poster = abs_url(poster, cfg["base"]) if poster else None
-
-    overview_el = soup.select_one(".wp-content p, .overview p, .Description p, [itemprop='description'], .Description")
+    poster_el = soup.select_one(".poster img, .sheader img, .Image img")
+    poster = abs_url(poster_el.get("data-src") or poster_el.get("src"), cfg["base"]) if poster_el else None
+    overview_el = soup.select_one(".wp-content p, .Description p, [itemprop='description']")
     overview = overview_el.get_text(strip=True) if overview_el else ""
-
-    is_tv = "/serie" in url or "/series" in url or soup.select_one(".se-c, #seasons, .episodios, .TPTblCn, .Seasons") is not None
-
+    is_tv = "/serie" in url or soup.select_one(".se-c, #seasons, .episodios, .Seasons") is not None
+    
     seasons = []
     if is_tv:
-        blocks = soup.select(".se-c, div[id^='season'], .TPTblCn, .Seasons .Se-a")
-        if not blocks:
-            eps = soup.select("a[href*='/episodio/']")
-            if eps:
-                episodes=[]
-                for idx, a in enumerate(eps, 1):
-                    ep_href = abs_url(a.get("href"), cfg["base"])
-                    ep_title = clean_title(a.get_text(strip=True)) or f"Episodio {idx}"
-                    m = re.search(r'episodio-(\d+)', ep_href)
-                    num = int(m.group(1)) if m else idx
-                    episodes.append({"id": ep_href, "number": num, "title": ep_title, "poster": poster})
-                episodes = list({e["id"]: e for e in episodes}.values())
-                episodes.sort(key=lambda e: e["number"])
-                seasons.append({"number": 1, "title": "Temporada 1", "episodes": episodes})
-        else:
+        # Intento 1: estructura vieja .se-c
+        blocks = soup.select(".se-c, .TPTblCn, .Seasons .Se-a, div[id^='season']")
+        if blocks:
             for s_idx, block in enumerate(blocks, 1):
-                num_el = block.select_one(".se-q, .title, span, .SeasName")
-                txt = num_el.get_text(strip=True) if num_el else f"Temporada {s_idx}"
-                m = re.search(r'(\d+)', txt)
+                m = re.search(r'(\d+)', block.select_one(".se-q, .SeasName, span").get_text(strip=True) if block.select_one(".se-q, .SeasName, span") else "")
                 s_num = int(m.group(1)) if m else s_idx
                 episodes=[]
-                for ep_el in block.select("li, a[href*='/episodio/']"):
-                    a = ep_el.select_one("a[href*='/episodio/']") or (ep_el if ep_el.name == "a" else None)
-                    if not a: continue
-                    ep_href = abs_url(a.get("href"), cfg["base"])
-                    if "/episodio/" not in ep_href: continue
-                    ep_title = clean_title(a.get_text(strip=True)) or f"Episodio {len(episodes)+1}"
-                    m2 = re.search(r'[xX\- ](\d+)$', ep_href)
-                    ep_num = int(m2.group(1)) if m2 else len(episodes)+1
-                    episodes.append({"id": ep_href, "number": ep_num, "title": ep_title, "poster": poster})
-                episodes = list({e["id"]: e for e in episodes}.values())
-                episodes.sort(key=lambda e: e["number"])
+                for a in block.select("a[href*='/episodio/'], a[href*='/serie/']"):
+                    href = abs_url(a.get("href"), cfg["base"])
+                    if not is_valid_content(href) and "/episodio/" not in href: continue
+                    if href == url: continue
+                    # si es link de episodio
+                    if "/episodio/" in href or re.search(r'/\d+x\d+', href):
+                        ep_title = clean_title(a.get_text(strip=True)) or f"Episodio {len(episodes)+1}"
+                        episodes.append({"id": href, "number": len(episodes)+1, "title": ep_title, "poster": poster})
                 if episodes:
                     seasons.append({"number": s_num, "title": f"Temporada {s_num}", "episodes": episodes})
+        
+        # Intento 2: si sigue vacio, busca TODOS los links de episodios en la pagina
+        if not seasons:
+            all_eps = []
+            for a in soup.select("a[href]"):
+                href = abs_url(a.get("href"), cfg["base"])
+                # cuevana3b usa /episodio/... o a veces /serie/harry-potter/episodio-1
+                if "/episodio/" in href or "/capitulo/" in href:
+                    if href not in [e["id"] for e in all_eps]:
+                        all_eps.append({"id": href, "number": len(all_eps)+1, "title": clean_title(a.get_text(strip=True)) or f"Episodio {len(all_eps)+1}", "poster": poster})
+            # tambien busca en scripts por si esta en JSON
+            if not all_eps:
+                html_str = str(soup)
+                for m in re.finditer(r'https://cuevana3b\.pro/episodio/[^"\']+', html_str):
+                    href = m.group(0)
+                    if href not in [e["id"] for e in all_eps]:
+                        all_eps.append({"id": href, "number": len(all_eps)+1, "title": f"Episodio {len(all_eps)+1}", "poster": poster})
+            if all_eps:
+                # agrupa en temporada 1 si no hay separacion
+                seasons.append({"number": 1, "title": "Temporada 1", "episodes": all_eps})
         type_ = "tvshow"
-    else:
-        type_ = "movie"
-
+    else: type_ = "movie"
     return {"id": url, "title": title, "type": type_, "poster": poster, "banner": poster, "overview": overview, "seasons": seasons if is_tv else None}
 
 @app.get("/api/{provider}/servers")
@@ -236,59 +224,32 @@ def servers(provider: str, url: str = Query(...)):
     url = abs_url(url, cfg["base"])
     soup = get_soup(url)
     servers = []
-    
-    # 1. DooPlay AJAX (cuevana viejo)
     for li in soup.select("#playeroptionsul li, li[data-post]"):
-        post = li.get("data-post")
-        nume = li.get("data-nume")
-        tipe = li.get("data-type") or "movie"
+        post, nume = li.get("data-post"), li.get("data-nume")
         name = li.get_text(strip=True).lower() or "servidor"
         if post and nume:
             try:
-                r = requests.post(cfg["base"] + "/wp-admin/admin-ajax.php",
-                    data={"action": "doo_player_ajax", "post": post, "nume": nume, "type": tipe},
-                    headers=HEADERS, timeout=10)
+                r = requests.post(cfg["base"] + "/wp-admin/admin-ajax.php", data={"action": "doo_player_ajax", "post": post, "nume": nume, "type": "movie"}, headers=HEADERS, timeout=10)
                 m = re.search(r'"embed_url"\s*:\s*"([^"]+)"', r.text)
-                if m:
-                    src = html.unescape(m.group(1).replace("\\/", "/"))
-                    servers.append({"id": f"{post}-{nume}", "name": name, "src": src})
-                    continue
+                if m: servers.append({"id": f"{post}-{nume}", "name": name, "src": html.unescape(m.group(1).replace("\\/", "/"))})
             except: pass
-    
-    # 2. Cuevana3b - TPlayerNv
-    for li in soup.select(".TPlayerNv li, li[data-tplayernv], .TPlayer li"):
-        src = li.get("data-tplayernv") or li.get("data-src") or li.get("data-url")
-        # a veces el src esta en data-lity o en onclick
-        if not src:
-            iframe = li.select_one("iframe")
-            if iframe: src = iframe.get("src") or iframe.get("data-src")
-        name = li.get_text(strip=True).lower() or "player"
-        if src:
-            src = abs_url(src, cfg["base"])
-            if "youtube" not in src:
-                servers.append({"id": name, "name": name, "src": src})
-
-    # 3. Iframes directos (cinehax unlimplay y cuevana3b)
-    for iframe in soup.select("iframe, .TPlayer iframe, .player iframe, .rptss iframe"):
-        src = iframe.get("src") or iframe.get("data-src") or iframe.get("data-lazy-src")
-        if not src: continue
+    for li in soup.select(".TPlayerNv li, li[data-tplayernv]"):
+        src = li.get("data-tplayernv") or li.get("data-src")
+        if src: servers.append({"id": li.get_text(strip=True).lower(), "name": li.get_text(strip=True).lower(), "src": abs_url(src, cfg["base"])})
+    for iframe in soup.select("iframe"):
+        src = iframe.get("src") or iframe.get("data-src")
+        if not src or "youtube" in src: continue
         src = abs_url(src, cfg["base"])
-        if "youtube" in src or "facebook" in src: continue
         name = "unlimplay" if "unlimplay" in src else "player"
         servers.append({"id": name, "name": name, "src": src})
-
-    uniq = {}
-    for s in servers:
-        if s["src"] not in uniq:
-            uniq[s["src"]] = s
-    return list(uniq.values())
+    return list({s["src"]: s for s in servers}.values())
 
 @app.get("/api/{provider}/search")
 def search(provider: str, q: str, page: int = 1):
     cfg = PROVIDERS.get(provider)
     soup = get_soup(f"{cfg['base']}/?s={q}")
     items, seen = [], set()
-    for el in soup.select("article, .TPost, .TPostMv, .result-item"):
+    for el in soup.select("a[href*='/pelicula/'], a[href*='/serie/']"):
         c = parse_card(el, cfg["base"])
         if c and c["id"] not in seen:
             seen.add(c["id"]); items.append(c)
@@ -299,8 +260,8 @@ def genre(provider: str, id: str, page: int = 1):
     cfg = PROVIDERS.get(provider)
     soup = get_soup(f"{cfg['base']}/genero/{id}/page/{page}/")
     items, seen = [], set()
-    for el in soup.select("article, .TPost"):
-        c = parse_card(el, cfg["base"])
+    for a in soup.select("a[href*='/pelicula/'], a[href*='/serie/']"):
+        c = parse_card(a, cfg["base"])
         if c and c["id"] not in seen:
             seen.add(c["id"]); items.append(c)
     return items
