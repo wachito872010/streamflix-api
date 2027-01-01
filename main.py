@@ -213,15 +213,19 @@ def detail(provider: str, url: str = Query(...)):
     if is_tv:
         # CUEVANA: .se-c > .se-q (numero) y .se-a li
         blocks = soup.select(".se-c, div[id^='season'], .aa-drp")
-        if not blocks: # fallback: buscar todos los links de episodios y agrupar
+
+        if not blocks:
             blocks = []
             eps = soup.select("a[href*='/episodio/']")
-            # crear temporada unica si no hay estructura
+
             if eps:
-                episodes=[]
-                              for idx, a in enumerate(eps[:30], 1):
+                episodes = []
+
+                for idx, a in enumerate(eps[:30], 1):
                     ep_href = a.get("href")
-                    ep_title = clean_title(a.get_text(strip=True)) or f"Episodio {idx}"
+                    ep_title = clean_title(
+                        a.get_text(strip=True)
+                    ) or f"Episodio {idx}"
 
                     m = re.search(r'episodio-(\d+)', ep_href)
                     num = int(m.group(1)) if m else idx
@@ -244,6 +248,7 @@ def detail(provider: str, url: str = Query(...)):
                     "title": "Temporada 1",
                     "episodes": episodes
                 })
+
         else:
             for s_idx, block in enumerate(blocks, 1):
                 # numero de temporada
