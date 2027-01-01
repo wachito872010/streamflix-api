@@ -15,11 +15,11 @@ HEADERS = {
 }
 
 PROVIDERS = {
-    "cuevana": {
-        "base": "https://cuevana3b.pro",
-        "movies": "/peliculas/page/{page}/",
-        "tvshows": "/series/page/{page}/",
-    },
+   "cuevana": {
+    "base": "https://cuevana3b.pro",
+    "movies": "/peliculas?page={page}",
+    "tvshows": "/series?page={page}",
+},
     "cinehax": {
         "base": "https://cinehax.com",
         "movies": "/peliculas/page/{page}/",
@@ -64,12 +64,13 @@ def parse_card(el) -> dict | None:
         return None
 
     # Titulo
-    title_el = el.select_one("h3, h2, .title, .entry-title, figcaption")
+    title_el = el.select_one(
+    ".item-detail p, h3, h2, .title, .entry-title, figcaption")
     title = clean_title(title_el.get_text(strip=True) if title_el else a.get_text(strip=True))
     if not title or len(title) < 2: return None
 
     # Poster - soporta data-src, src, data-lazy-src
-    img = el.select_one("img")
+    img = el.select_one("img.poster, img")
     poster = None
     if img:
         poster = img.get("data-src") or img.get("data-lazy-src") or img.get("src")
@@ -124,7 +125,7 @@ def movies(provider: str, page: int = 1):
     soup = get_soup(cfg["base"] + path)
     items = []
     seen=set()
-    for el in soup.select("article, .TPost, .poster, li"):
+    for el in soup.select(".movie-item"):
         c = parse_card(el)
         if c and c["id"] not in seen:
             seen.add(c["id"]); items.append(c)
