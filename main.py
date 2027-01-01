@@ -219,14 +219,31 @@ def detail(provider: str, url: str = Query(...)):
             # crear temporada unica si no hay estructura
             if eps:
                 episodes=[]
-                for idx, a in enumerate(eps[:30], 1):
+                              for idx, a in enumerate(eps[:30], 1):
                     ep_href = a.get("href")
                     ep_title = clean_title(a.get_text(strip=True)) or f"Episodio {idx}"
-                    # intenta sacar numero del href epiXX
+
                     m = re.search(r'episodio-(\d+)', ep_href)
                     num = int(m.group(1)) if m else idx
-                    episodes.append({"id": ep_href, "number": num, "title": ep_title, "poster": poster})
-                seasons.append({"number": 1, "title": "Temporada 1", "episodes": episodes})
+
+                    episodes.append({
+                        "id": ep_href,
+                        "number": num,
+                        "title": ep_title,
+                        "poster": poster
+                    })
+
+                episodes = list({
+                    e["id"]: e for e in episodes
+                }.values())
+
+                episodes.sort(key=lambda e: e["number"])
+
+                seasons.append({
+                    "number": 1,
+                    "title": "Temporada 1",
+                    "episodes": episodes
+                })
         else:
             for s_idx, block in enumerate(blocks, 1):
                 # numero de temporada
@@ -249,8 +266,12 @@ def detail(provider: str, url: str = Query(...)):
                     m2 = re.search(r'[xX\- ](\d+)$', ep_href)
                     ep_num = int(m2.group(1)) if m2 else len(episodes)+1
                     episodes.append({"id": ep_href, "number": ep_num, "title": ep_title, "poster": poster})                
-                # Deduplica episodios
-                episodes = list({e["id"]: e for e in episodes}.values())
+                # Deduplica episodios y los ordena por número
+                episodes = list({
+                    e["id"]: e for e in episodes
+                }.values())
+
+                episodes.sort(key=lambda e: e["number"])
                 if episodes:
                     seasons.append({"number": s_num, "title": f"Temporada {s_num}", "episodes": episodes})
         type_ = "tvshow"
