@@ -133,22 +133,61 @@ def movies(provider: str, page: int = 1):
 @app.get("/api/{provider}/tvshows")
 def tvshows(provider: str, page: int = 1):
     cfg = PROVIDERS.get(provider)
-    if not cfg: return []
+    if not cfg:
+        return []
+
     path = fetch_catalog(provider, "tvshows").format(page=page)
     soup = get_soup(cfg["base"] + path)
+
     items = []
-    seen=set()
+    seen = set()
+
+    if provider == "cuevana":
+        for a in soup.select("a[href*='/serie/']"):
+            href = a.get("href", "").strip()
+
+            if not href or href in seen:
+                continue
+
+            title_el = a.select_one(".item-detail p")
+            img = a.select_one("img.poster")
+
+            title = clean_title(
+                title_el.get_text(strip=True) if title_el else ""
+            )
+
+            if not title or not img:
+                continue
+
+            poster = (
+                img.get("data-src")
+                or img.get("data-lazy-src")
+                or img.get("src")
+            )
+
+            if poster and poster.startswith("//"):
+                poster = "https:" + poster
+            elif poster and poster.startswith("/"):
+                poster = cfg["base"] + poster
+
+            seen.add(href)
+
+            items.append({
+                "id": href,
+                "title": title,
+                "type": "tvshow",
+                "poster": poster,
+                "banner": poster
+            })
+
+        return items
+
     for el in soup.select("article, .TPost, .poster, li"):
         c = parse_card(el)
-        if c and "movie" not in c["type"] and c["id"] not in seen:
-             seen.add(c["id"]); items.append(c)
-    # fallback si no hay nada es porque el selector no coincidio
-    if not items:
-        for el in soup.select("a[href*='/serie/']"):
-            parent = el.find_parent("article") or el.find_parent("li") or el
-            c = parse_card(parent)
-            if c and c["id"] not in seen:
-                seen.add(c["id"]); items.append(c)
+        if c and c["type"] == "tvshow" and c["id"] not in seen:
+            seen.add(c["id"])
+            items.append(c)
+
     return items
 @app.get("/api/{provider}/detail")
 def detail(provider: str, url: str = Query(...)):
