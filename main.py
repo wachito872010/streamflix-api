@@ -80,21 +80,19 @@ def parse_card(el) -> dict | None:
 
     # Tipo por URL
     type_ = "tvshow" if ("/serie" in href or "/series" in href) else "movie"
-
     return {"id": href, "title": title, "type": type_, "poster": poster, "banner": poster}
-
 @app.get("/api/{provider}/home")
 def home(provider: str):
     cfg = PROVIDERS.get(provider)
-    if not cfg: return {"categories": []}
-       try:
+    if not cfg:
+        return {"categories": []}
+    try:
         soup = get_soup(cfg["base"] + "/")
     except Exception as e:
         print(f"ERROR HOME {provider}: {e}")
         return {"categories": [], "error": str(e)}
     categories = []
     seen_ids = set()
-
     # Cuevana y CineHax usan .module, section, .Top
     for block in soup.select("section, div.module, div.Top, .home-section"):
         h = block.select_one("h2, h3, .widget-title, .Title")
@@ -104,25 +102,20 @@ def home(provider: str):
         if "episodio" in cat_name.lower(): # FILTRO: NO MOSTRAR "Ultimos Episodios" en home
             continue
         if len(cat_name) > 35: continue
-
         items = []
         for el in block.select("article, .TPost, .poster, li.TPostMv, .item"):
             card = parse_card(el)
             if card and card["id"] not in seen_ids:
                 seen_ids.add(card["id"])
-                items.append(card)
-        
+                items.append(card)        
         # Deduplica por id dentro de la categoria
         items = list({x["id"]: x for x in items}.values())
         if len(items) >= 3: # solo categorias con contenido
             categories.append({"name": cat_name, "list": items})
-
     return {"categories": categories}
-
 def fetch_catalog(provider: str, type_: str):
     cfg = PROVIDERS[provider]
     return cfg["movies"] if type_ == "movies" else cfg["tvshows"]
-
 @app.get("/api/{provider}/movies")
 def movies(provider: str, page: int = 1):
     cfg = PROVIDERS.get(provider)
@@ -136,7 +129,6 @@ def movies(provider: str, page: int = 1):
         if c and c["id"] not in seen:
             seen.add(c["id"]); items.append(c)
     return items
-
 @app.get("/api/{provider}/tvshows")
 def tvshows(provider: str, page: int = 1):
     cfg = PROVIDERS.get(provider)
@@ -157,7 +149,6 @@ def tvshows(provider: str, page: int = 1):
             if c and c["id"] not in seen:
                 seen.add(c["id"]); items.append(c)
     return items
-
 @app.get("/api/{provider}/detail")
 def detail(provider: str, url: str = Query(...)):
     cfg = PROVIDERS.get(provider)
@@ -168,21 +159,16 @@ def detail(provider: str, url: str = Query(...)):
         serie_a = s.select_one("a[href*='/serie/'], a[href*='/series/']")
         if serie_a:
             url = serie_a.get("href")
-
     soup = get_soup(url)
     # Titulo
     title_el = soup.select_one("h1, .sheader h1, .data h1, .Title")
-    title = clean_title(title_el.get_text(strip=True) if title_el else "Sin titulo")
-    
+    title = clean_title(title_el.get_text(strip=True) if title_el else "Sin titulo")    
     poster_el = soup.select_one(".poster img, .sheader .poster img, .Image img")
     poster = poster_el.get("data-src") or poster_el.get("src") if poster_el else None
     if poster and poster.startswith("//"): poster = "https:" + poster
-
     overview_el = soup.select_one(".wp-content p, .overview p, .Description p, [itemprop='description']")
     overview = overview_el.get_text(strip=True) if overview_el else ""
-
     is_tv = "/serie" in url or "/series" in url or soup.select_one(".se-c, #seasons, .episodios") is not None
-
     seasons = []
     if is_tv:
         # CUEVANA: .se-c > .se-q (numero) y .se-a li
@@ -208,7 +194,6 @@ def detail(provider: str, url: str = Query(...)):
                 txt = num_el.get_text(strip=True) if num_el else f"Temporada {s_idx}"
                 m = re.search(r'(\d+)', txt)
                 s_num = int(m.group(1)) if m else s_idx
-
                 episodes=[]
                 for ep_el in block.select("li, a[href*='/episodio/']"):
                     a = ep_el.select_one("a[href*='/episodio/']") or ep_el if ep_el.name == "a" else None
@@ -223,29 +208,24 @@ def detail(provider: str, url: str = Query(...)):
                     if ep_title.lower().startswith("ver "): ep_title = clean_title(ep_title)
                     m2 = re.search(r'[xX\- ](\d+)$', ep_href)
                     ep_num = int(m2.group(1)) if m2 else len(episodes)+1
-                    episodes.append({"id": ep_href, "number": ep_num, "title": ep_title, "poster": poster})
-                
+                    episodes.append({"id": ep_href, "number": ep_num, "title": ep_title, "poster": poster})                
                 # Deduplica episodios
                 episodes = list({e["id"]: e for e in episodes}.values())
                 if episodes:
                     seasons.append({"number": s_num, "title": f"Temporada {s_num}", "episodes": episodes})
-
         type_ = "tvshow"
     else:
         type_ = "movie"
-
     return {
         "id": url, "title": title, "type": type_, 
         "poster": poster, "banner": poster, "overview": overview,
         "seasons": seasons if is_tv else None
     }
-
 @app.get("/api/{provider}/servers")
 def servers(provider: str, url: str = Query(...)):
     cfg = PROVIDERS.get(provider)
     soup = get_soup(url)
     servers = []
-
     if provider == "cuevana":
         # DooPlay: data-post / data-nume
         for li in soup.select("#playeroptionsul li, li[data-post]"):
@@ -272,7 +252,6 @@ def servers(provider: str, url: str = Query(...)):
             iframe = li.select_one("iframe")
             if iframe and iframe.get("src"):
                 servers.append({"id": name, "name": name, "src": iframe.get("src")})
-
     # CINEHAX y fallback generico para ambos
     # Busca todos los iframes y opciones con data-server
     for iframe in soup.select("iframe"):
@@ -282,21 +261,18 @@ def servers(provider: str, url: str = Query(...)):
         if "youtube" in src or "facebook" in src: continue
         name = "unlimplay" if "unlimplay" in src else iframe.get("title") or "player"
         servers.append({"id": name.lower(), "name": name.lower(), "src": src})
-
     for li in soup.select("[data-server], .OptionsLangDisp li, .player-option"):
         src = li.get("data-src") or li.get("data-link") or li.get("data-url")
         name = (li.get("data-server") or li.get_text(strip=True) or "servidor").lower()
         if src:
             if src.startswith("//"): src = "https:" + src
             servers.append({"id": name, "name": name, "src": src})
-
     # Deduplica por src y asegura que unlimplay no se filtre
     uniq = {}
     for s in servers:
         if s["src"] not in uniq:
             uniq[s["src"]] = s
     return list(uniq.values())
-
 @app.get("/api/{provider}/search")
 def search(provider: str, q: str, page: int = 1):
     cfg = PROVIDERS.get(provider)
@@ -308,7 +284,6 @@ def search(provider: str, q: str, page: int = 1):
         if c and c["id"] not in seen:
             seen.add(c["id"]); items.append(c)
     return items
-
 @app.get("/api/{provider}/genre")
 def genre(provider: str, id: str, page: int = 1):
     cfg = PROVIDERS.get(provider)
