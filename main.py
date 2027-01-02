@@ -274,62 +274,92 @@ def detail(provider: str, url: str = Query(...)):
     else: type_="movie"
     return {"id":url,"title":title,"type":type_,"poster":poster,"banner":banner,"overview":overview,"seasons":seasons if is_tv else None}
 
+
 @app.get("/api/{provider}/servers")
 def servers(provider: str, url: str = Query(...)):
     cfg = PROVIDERS.get(provider)
+    if not cfg:
+        return []
+
     url = abs_url(url, cfg["base"])
-    soup = get_soup(url)
-    html_str = str(soup)
-    servers=[]
-    def add(name, src):
-        if not src: return
-        src=abs_url(src.strip(), cfg["base"])
-        if "youtube" in src or "facebook" in src or src.startswith("data:"): return
-        if len(src)<10: return
-        servers.append({"id":name.lower(),"name":name.lower(),"src":src})
-    # 1. iframes
-    for iframe in soup.select("iframe"):
-        src=iframe.get("src") or iframe.get("data-src") or iframe.get("data-lazy-src")
-        if src: add("unlimplay" if "unlimplay" in src else "player", src)
-    # 2. video/source
-    for v in soup.select("video source, video"):
-        src=v.get("src") or v.get("data-src")
-        if src: add("directo", src)
-    # 3. data attrs
-    for el in soup.select("[data-src],[data-url],[data-embed],[data-player],[data-tplayernv]"):
-        for at in ["data-tplayernv","data-src","data-url","data-embed","data-player"]:
-            if el.get(at): add(el.get_text(strip=True)[:20] or "player", el.get(at))
-    # 4. scripts m3u8/mp4/unlimplay
-    for m in re.finditer(r'https?://[^"\']+\.(?:m3u8|mp4)[^"\']*', html_str):
-        add("directo", m.group(0))
-    for m in re.finditer(r'https?://[^"\']*(?:unlimplay|voe|filemoon|mixdrop|streamwish|dood|uqload|okru|netu|waaw|filelions|vidhide)[^"\']*', html_str, re.I):
-        u=html.unescape(m.group(0)).replace("\\/","/")
-        add("unlimplay" if "unlimplay" in u.lower() else "embed", u)
-    for m in re.finditer(r'"(?:embed_url|file|source|src)"\s*:\s*"([^"]+)"', html_str):
-        u=html.unescape(m.group(1)).replace("\\/","/")
-        if u.startswith("http"): add("embed", u)
-    # 5. __NEXT_DATA__
-    nxt=soup.select_one("script#__NEXT_DATA__")
-    if nxt:
-        txt=nxt.get_text()
-        for m in re.finditer(r'https?://[^"\']+(?:\.m3u8|\.mp4|unlimplay|/embed/)[^"\']*', txt):
-            add("next", html.unescape(m.group(0)))
-    # 6. si vacio, sigue links /ver /player /embed
+
+    try:
+        soup = get_soup(url)
+    except Exception as e:
+        return {"error": str(e), "servers": []}
+
+    servers = []
+    seen = set()
+
+    def add_server(name, src):
+        if not src:
+            return
+
+        src = html.unescape(src.strip())
+        src = abs_url(src, cfg["base"])
+
+        if not src or src.startswith("data:"):
+            return
+
+        if src in seen:
+            return
+
+        if any(x in src.lower() for x in [
+            "youtube.com",
+            "facebook.com"
+        ]):
+            return
+
+        seen.add(src)
+
+        servers.append({
+            "id": re.sub(
+                r'[^a-z0-9]+',
+                '-',
+                name.lower()
+            ).strip('-'),
+            "name": name.strip(),
+            "src": src
+        })
+
+    # 1. Servidores originales de Cuevana
+    for li in soup.select("li[data-server]"):
+        src = li.get("data-server")
+
+        name_el = li.select_one("span:first-child")
+
+        name = (
+            name_el.get_text(" ", strip=True)
+            if name_el
+            else li.get_text(" ", strip=True)
+        )
+
+        if not name:
+            name = "Servidor"
+
+        add_server(name, src)
+
+    # 2. Iframes presentes directamente en la página
     if not servers:
-        for a in soup.select("a[href]")[:40]:
-            href=abs_url(a.get("href"), cfg["base"])
-            if any(k in href.lower() for k in ["/ver","/play","/reproducir","/watch","/embed","/player","/server"]):
-                try:
-                    s2=get_soup(href)
-                    for ifr in s2.select("iframe"):
-                        src=ifr.get("src") or ifr.get("data-src")
-                        if src: add("player", src)
-                    if servers: break
-                except: continue
-    uniq={}
-    for s in servers:
-        if s["src"] not in uniq: uniq[s["src"]]=s
-    return list(uniq.values())
+        for iframe in soup.select("iframe"):
+            src = (
+                iframe.get("src")
+                or iframe.get("data-src")
+                or iframe.get("data-lazy-src")
+            )
+
+            if src:
+                add_server("Player", src)
+
+    # 3. Fuentes directas de vídeo
+    for video in soup.select("video, video source"):
+        src = video.get("src") or video.get("data-src")
+
+        if src:
+            add_server("Directo", src)
+
+    return servers
+
 
 @app.get("/api/{provider}/search")
 def search(provider: str, q: str, page: int = 1):
